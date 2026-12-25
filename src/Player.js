@@ -1,4 +1,4 @@
-import React, { useState, useRef } from "react";
+import React, { useState, useRef, useEffect } from "react";
 import "./App.css";
 import { Card, List, Avatar } from "antd";
 import "antd/dist/antd.css";
@@ -19,10 +19,15 @@ import checked_library_dark from "./images/checkToLibrary(copy).png";
 const FlipCover = ({ children, onConfirm, className }) => {
   const [flipped, setFlipped] = useState(false);
   const lastTap = useRef(0);
+  const coverRef = useRef(null);
 
-  const handleTap = () => {
+  const handleTap = (event) => {
+    // Keep cover taps from reaching the window-level particle click handler.
+    if (event && event.stopPropagation) {
+      event.stopPropagation();
+    }
     const now = Date.now();
-    if (lastTap.current !== 0 && now - lastTap.current < 350) {
+    if (lastTap.current !== 0 && now - lastTap.current < 450) {
       setFlipped((f) => !f);
       lastTap.current = 0;
       return;
@@ -30,8 +35,34 @@ const FlipCover = ({ children, onConfirm, className }) => {
     lastTap.current = now;
   };
 
+  // Dismiss the remove prompt when tapping anywhere outside the cover.
+  useEffect(() => {
+    if (!flipped) {
+      return;
+    }
+    const handleOutside = (event) => {
+      if (coverRef.current && !coverRef.current.contains(event.target)) {
+        setFlipped(false);
+      }
+    };
+    // Defer so the click that flipped it doesn't immediately close it.
+    const id = setTimeout(() => {
+      document.addEventListener("click", handleOutside);
+    }, 0);
+    return () => {
+      clearTimeout(id);
+      document.removeEventListener("click", handleOutside);
+    };
+  }, [flipped]);
+
   return (
-    <div className={"flip-cover " + (className || "")} onClick={handleTap}>
+    <div
+      ref={coverRef}
+      className={
+        "flip-cover " + (flipped ? "flipped " : "") + (className || "")
+      }
+      onClick={handleTap}
+    >
       <div className="flip-cover-inner">
         <div className="flip-cover-front">{children}</div>
         <div
@@ -55,19 +86,20 @@ const QueueItem = ({ track, index, onRemove }) => (
     style={{ height: "100%", border: "4px solid #0000" }}
   >
     <List.Item.Meta
+      className="queue-item-meta"
       style={{ display: "block" }}
       avatar={
         <FlipCover onConfirm={() => onRemove(index)}>
           <Avatar
             shape="square"
             size="large"
-            src={track.image.url}
-            style={{ height: "50%", width: "150px" }}
+            src={track.image?.url}
+            style={{ height: "100%", width: "100%" }}
           />
         </FlipCover>
       }
       title={<p href="https://ant.design">{track.name}</p>}
-      description={track.artists.map((artist) => artist.name).join(", ")}
+      description={(track.artists || []).map((artist) => artist.name).join(", ")}
     />
   </List.Item>
 );
@@ -343,17 +375,19 @@ const Player = (props) => {
                   }}
                 >
                   <FlipCover
+                    key={props.total_queue[props.queue_pos]?.uri}
                     className="flip-cover-main"
                     onConfirm={() => props.removeFunc(props.queue_pos)}
                   >
                     <img
                       style={{
+                        height: "100%",
+                        width: "auto",
                         maxWidth: "100%",
-                        maxHeight: "100%",
                         margin: "auto",
                         display: "block",
                       }}
-                      src={props.total_queue[props.queue_pos]?.image.url}
+                      src={props.total_queue[props.queue_pos]?.image?.url}
                       alt="player"
                     />
                   </FlipCover>
@@ -462,7 +496,14 @@ const Player = (props) => {
         </div>
       ) : (
         <>
-          <h3 style={{ display: "block", height: "50%", marginBottom: "0" }}>
+          <h3
+            style={{
+              display: "block",
+              height: "50%",
+              marginBottom: "0",
+              visibility: props.searchFocused ? "hidden" : "visible",
+            }}
+          >
             Select A Song To Begin
           </h3>
         </>

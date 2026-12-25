@@ -556,14 +556,24 @@ svg {
 .flip-cover {
   position: relative;
   display: block;
-  height: 100%;
+  height: 50%;
   width: 150px;
+  margin: auto;
   perspective: 600px;
   cursor: pointer;
+  touch-action: manipulation;
+}
+
+/* Center the flip covers in the queue only (not search results) */
+.queue-item-meta .ant-list-item-meta-avatar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .flip-cover-main {
-  width: 100%;
+  width: auto;
+  height: 100%;
 }
 
 .flip-cover-inner {
@@ -602,4 +612,32 @@ svg {
   font-size: 1rem;
   border-radius: 4px;
   cursor: pointer;
+}
+
+/* Search box lifted to the top of the screen while focused */
+.Search--focused {
+  position: fixed;
+  top: 8vh;
+  left: 6%;
+  width: 88%;
+  height: auto;
+  margin: 0;
+  z-index: 2001;
+  text-align: initial;
+}
+
+.search-backdrop {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background: rgba(0, 0, 0, 0.5);
+  z-index: 2000;
+}
+
+/* Center the search result text */
+.Search .ant-list-item-meta-title,
+.Search .ant-list-item-meta-description {
+  text-align: center;
 }

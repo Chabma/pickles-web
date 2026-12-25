@@ -107,21 +107,77 @@ let endSong = false;
 let tickInterval = null;
 let lastSecond = Date.now();
 
+// TEMP DEBUG (media session investigation) - remove when done
+const dbgLines = [];
+let lastDbgTitle = null;
+const dbgLog = (msg) => {
+  dbgLines.push(`${new Date().toLocaleTimeString()} ${msg}`);
+  if (dbgLines.length > 40) {
+    dbgLines.shift();
+  }
+};
+const dbgText = () => dbgLines.join("\n") || "no debug events yet";
+const dbgClear = () => {
+  dbgLines.length = 0;
+};
+const dbgEnvironment = () => {
+  try {
+    const media = document.querySelectorAll("audio, video");
+    dbgLog(
+      `env: audio/video=${media.length} iframes=${window.frames.length}`
+    );
+    media.forEach((el, i) => {
+      dbgLog(
+        `env: media[${i}] ${el.tagName} paused=${el.paused} t=${Math.round(
+          el.currentTime
+        )} dur=${Math.round(el.duration || 0)}`
+      );
+    });
+    for (let i = 0; i < window.frames.length; i++) {
+      let access = "? ";
+      try {
+        access = window.frames[i].document ? "same-origin" : "no-doc";
+      } catch (e) {
+        access = "CROSS-ORIGIN";
+      }
+      let src = "";
+      try {
+        src = (document.querySelectorAll("iframe")[i] || {}).src || "";
+      } catch (e) {}
+      dbgLog(`env: iframe[${i}] ${access} ${String(src).slice(0, 40)}`);
+    }
+    dbgLog(
+      `env: playbackState=${
+        navigator.mediaSession && navigator.mediaSession.playbackState
+      }`
+    );
+    dbgLog(
+      `env: top metadata=${
+        navigator.mediaSession &&
+        navigator.mediaSession.metadata &&
+        navigator.mediaSession.metadata.title
+      }`
+    );
+  } catch (e) {
+    dbgLog(`env: ERROR ${e && e.message}`);
+  }
+};
+
 class App extends Component {
   constructor() {
     super();
     this.accessToken = null;
-    this.tokenExpiry = null;
-    this.refreshTokenPromise = null;
-    this.refresh_token = null;
-    this.lastConnectionCheck = 0;
-    this.isReconnecting = false;
-    this.reconnectTimer = null;
-    this.deviceWasReady = false;
-    this.pendingResume = null;
-    this.isRecreating = false;
-    this.resumeAttempts = 0;
     this.featureCache = {};
+    this.lastMediaSessionSync = 0;
+    this.searchRef = React.createRef();
+    this.recovering = false;
+    this.pendingPlayPosition = null;
+    this.lastRecoveryAt = 0;
+    this.lastDeviceSync = 0;
+    this.lastRebuildAt = 0;
+    this.lastSetUpAt = 0;
+    this.keepAliveAudio = null;
+    this.keepAliveUrl = null;
     this.state = {
       //Variables for login / refresh / flobal
       token: null,
@@ -151,6 +207,9 @@ class App extends Component {
       //Search
       searchValue: "",
       searchResults: [],
+      searchFocused: false,
+      debugOpen: false,
+      debugNow: Date.now(),
 
       //Additional Feature Info
       next_features: [],
@@ -181,9 +240,9 @@ class App extends Component {
       .then(({ tracks }) => {
         //create an item for each search result
         let results = [];
-        tracks.items.forEach((element) => {
+        (tracks?.items ?? []).forEach((element) => {
           let artists = [];
-          element.artists.forEach((artist) => artists.push(artist.name));
+          (element.artists ?? []).forEach((artist) => artists.push(artist.name));
 
           results.push(
             <SearchItem
@@ -195,11 +254,13 @@ class App extends Component {
                 this.setState({
                   searchValue: value,
                   searchResults: results,
+                  searchFocused: false,
                 });
               }}
               playFunc={this.play}
               queueFunc={this.queue}
               player={this.state.player}
+              isDark={this.state.isDark}
             />
           );
         });
@@ -288,7 +349,7 @@ class App extends Component {
       songDuration: track.duration_ms,
       name: track.name,
       artists: track.artists,
-      image: track.album.images[0],
+      image: track.album?.images?.[0],
       item: (
         <List.Item
           key={track.uri.concat("-", Date.now.toString())}
@@ -300,7 +361,7 @@ class App extends Component {
               <Avatar
                 shape="square"
                 size="large"
-                src={track.album.images[0].url}
+                src={track.album?.images?.[0]?.url}
                 style={{ height: "50%", width: "150px" }}
               />
             }
@@ -327,11 +388,12 @@ class App extends Component {
     //TODO: determine if this is needed
   };
 
-  play = (queuePosition = this.state.queue_pos, tickBool = false) => {
+  play = (queuePosition = this.state.queue_pos, tickBool = false, attempt = 0) => {
     /*
   Call spotify api to play the song at `queuePosition` via current web player (calls update playing function)
   */
     console.log(tickBool)
+    this.startKeepAlive();
 
     if (queuePosition >= 0) {
       if (queuePosition >= this.state.total_queue.length) {
@@ -364,8 +426,18 @@ class App extends Component {
                       playLock: false,
                     },
                   );
-                  console.log("retrying")
-                  this.play(queuePosition, tickBool);
+                  if (attempt < 2) {
+                    console.log("retrying play", response.status)
+                    setTimeout(
+                      () => this.play(queuePosition, tickBool, attempt + 1),
+                      500
+                    );
+                  } else {
+                    console.log("play failed, giving up", response.status);
+                    dbgLog(`event: play failed ${response.status}`);
+                    this.setState({ is_playing: false, progress_ms: 0 });
+                    this.recoverPlayback(queuePosition);
+                  }
                 }
                 else{
                   if(tickBool){
@@ -378,10 +450,13 @@ class App extends Component {
                   this.setState(
                     {
                       queue_pos: queuePosition,
+                      progress_ms: 0,
                       playLock: false,
+                      current: true,
                     },
                     () => {
                       if(debug){console.log("updating based on play function")}
+                      this.updateMediaSession(true);
                       //TODO is this needed?
                       // if (!this.state.isPicklesPlayer) {
                       //   this.updatePlaying(false);
@@ -397,8 +472,16 @@ class App extends Component {
                   },
                 );
                 console.log(error);
-                console.log("retrying")
-                this.play(queuePosition, tickBool);
+                if (attempt < 2) {
+                  console.log("retrying play after error")
+                  setTimeout(
+                    () => this.play(queuePosition, tickBool, attempt + 1),
+                    500
+                  );
+                } else {
+                  this.setState({ is_playing: false, progress_ms: 0 });
+                  this.recoverPlayback(queuePosition);
+                }
               });
           });
       }
@@ -409,131 +492,388 @@ class App extends Component {
     lastSecond = Date.now();
   }
 
-  resume = () => {
+  registerMediaSessionHandlers() {
     /*
-  Resume the current track at its last known position. If the SDK device has
-  expired while paused, recreate it first and resume once it is ready.
+  (Re)register lock-screen actions. Called after metadata so it wins over the
+  SDK's own handlers, which it installs around connect(). Each action is
+  guarded because support varies by platform.
   */
-    const track = this.state.total_queue[this.state.queue_pos];
-    if (!track) {
+    if (!("mediaSession" in navigator)) {
       return;
     }
-    this.pendingResume = {
-      uri: track.uri,
-      positionMs: this.state.progress_ms || 0,
+    const player = this.state.player;
+    if (!player) {
+      return;
+    }
+    const set = (action, handler) => {
+      try {
+        navigator.mediaSession.setActionHandler(action, handler);
+      } catch (e) {
+        console.log("mediaSession action not supported:", action);
+      }
     };
-    this.resumeAttempts = 0;
-    this.ensureDeviceThenResume();
-  };
+    set("play", () => {
+      if (player.activateElement) {
+        player.activateElement().then(() => player.resume());
+      } else {
+        player.resume();
+      }
+    });
+    set("pause", () => player.pause());
+    set("previoustrack", () => this.play(this.state.queue_pos - 1));
+    set("nexttrack", () => this.play(this.state.queue_pos + 1));
+    set("seekto", (details) => {
+      if (details && details.seekTime != null) {
+        player.seek(details.seekTime * 1000);
+      }
+    });
+  }
 
-  ensureDeviceThenResume = () => {
-    const deviceId = this.state.deviceID;
-    const token = this.accessToken || this.state.token;
-    if (!deviceId) {
-      this.recreatePlayer();
+  updateMediaSession(isPlaying = this.state.is_playing) {
+    /*
+  Keep the phone / lock screen media controls in sync with the current track.
+  */
+    if (!("mediaSession" in navigator)) {
       return;
     }
+    const track = this.state.total_queue[this.state.queue_pos];
+    if (track) {
+      const expectedTitle = track.name ?? "Pickles Music Player";
+      try {
+        navigator.mediaSession.metadata = new window.MediaMetadata({
+          title: expectedTitle,
+          artist:
+            track.artists?.map((artist) => artist.name).join(", ") || "Pickles",
+          album: "Pickles",
+          artwork: [{ src: track.image?.url ?? "./images/logo.png" }],
+        });
+      } catch (e) {
+        dbgLog(`media: SET ERROR ${e && e.message}`);
+      }
+      if (expectedTitle !== lastDbgTitle) {
+        lastDbgTitle = expectedTitle;
+        dbgLog(`media: MediaMetadata is ${typeof window.MediaMetadata}`);
+        dbgLog(`media: set "${expectedTitle}"`);
+        setTimeout(() => {
+          const actual =
+            navigator.mediaSession &&
+            navigator.mediaSession.metadata &&
+            navigator.mediaSession.metadata.title;
+          dbgLog(
+            actual === expectedTitle
+              ? `media: still "${actual}" after 2s (GOOD)`
+              : `media: CHANGED after 2s -> ${actual}`
+          );
+        }, 2000);
+      }
+    }
+    try {
+      navigator.mediaSession.playbackState = isPlaying ? "playing" : "paused";
+    } catch (e) {
+      dbgLog(`media: playbackState ERROR ${e && e.message}`);
+    }
+    if (track && track.songDuration) {
+      try {
+        const duration = track.songDuration / 1000;
+        navigator.mediaSession.setPositionState({
+          duration,
+          playbackRate: 1,
+          position: Math.max(0, Math.min(this.state.progress_ms / 1000, duration)),
+        });
+      } catch (e) {
+        dbgLog(`media: positionState ERROR ${e && e.message}`);
+      }
+    }
+    // Re-assert after the SDK's own state handling for this event has run.
+    setTimeout(() => this.registerMediaSessionHandlers(), 0);
+  }
+
+  finishRecovery() {
+    this.recovering = false;
+    if (this.pendingPlayPosition != null) {
+      const pos = this.pendingPlayPosition;
+      this.pendingPlayPosition = null;
+      this.play(pos);
+    }
+  }
+
+  syncDevice(recover = false) {
+    /*
+  Refresh the device list and make sure state.deviceID points at a live
+  player, adopting a reconnected SDK device or rebuilding if it is gone.
+  */
     fetch(`https://api.spotify.com/v1/me/player/devices`, {
       method: "GET",
-      headers: { Authorization: `Bearer ${token}` },
-    })
-      .then((response) => response.json())
-      .then((data) => {
-        const ids = (data.devices || []).map((d) => d.id);
-        if (ids.includes(deviceId)) {
-          this.doResume(deviceId);
-        } else {
-          this.recreatePlayer();
-        }
-      })
-      .catch(() => this.recreatePlayer());
-  };
-
-  doResume = (deviceId) => {
-    const pending = this.pendingResume;
-    if (!pending || !deviceId) {
-      return;
-    }
-    const body = { uris: [pending.uri] };
-    if (pending.positionMs && pending.positionMs > 0) {
-      body.position_ms = Math.round(pending.positionMs);
-    }
-    const token = this.accessToken || this.state.token;
-    fetch(`https://api.spotify.com/v1/me/player/play?device_id=${deviceId}`, {
-      method: "PUT",
-      body: JSON.stringify(body),
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
-      },
+      headers: { Authorization: `Bearer ${this.state.token}` },
     })
       .then((response) => {
-        if (response.ok) {
-          this.pendingResume = null;
-          this.setState({ is_playing: true });
-          if ("mediaSession" in navigator) {
-            navigator.mediaSession.playbackState = "playing";
+        if (response.status === 401) {
+          this.refreshToken(0);
+          throw Error("Unauthorized device sync");
+        }
+        return response.json();
+      })
+      .then((data) => {
+        const devices = data.devices || [];
+        this.setState({ devices });
+        const ids = devices.map((device) => device.id);
+        if (this.state.deviceID && ids.includes(this.state.deviceID)) {
+          if (recover) {
+            this.finishRecovery();
           }
+          return;
+        }
+        const pickles = devices.find(
+          (device) => device.name === "Pickles Web Player"
+        );
+        if (pickles) {
+          this.setState({ deviceID: pickles.id }, () => {
+            if (recover) {
+              this.finishRecovery();
+            }
+          });
+        } else if (recover) {
+          this.rebuildPlayer();
         } else {
-          this.recreatePlayer();
+          console.log("device missing from player list; waiting for recovery");
         }
       })
-      .catch(() => this.recreatePlayer());
-  };
+      .catch((error) => {
+        console.log("device sync failed", error);
+        if (recover) {
+          this.recovering = false;
+        }
+      });
+  }
 
-  recreatePlayer = () => {
-    /*
-  Tear down the current SDK player and create a fresh one. The ready listener
-  picks up any pendingResume once the new device is registered.
-  */
-    if (this.isRecreating) {
+  rebuildPlayer() {
+    if (Date.now() - this.lastRebuildAt < 30000) {
+      this.recovering = false;
       return;
     }
-    if (this.resumeAttempts >= 3) {
-      this.pendingResume = null;
-      this.play(this.state.queue_pos);
-      return;
-    }
-    this.resumeAttempts += 1;
-    this.isRecreating = true;
-    const old = this.state.player;
-    if (old) {
+    this.lastRebuildAt = Date.now();
+    dbgLog("event: rebuilding player");
+    if (this.state.player && this.state.player.disconnect) {
       try {
-        old.disconnect().catch(() => {});
+        this.state.player.disconnect();
       } catch (e) {}
     }
     this.setUpPlayer(
       {
-        access_token: this.accessToken || this.state.token,
-        refresh_token: this.refresh_token || this.state.refresh_token,
+        access_token: this.state.token,
+        refresh_token: this.state.refresh_token,
       },
       false
     );
+  }
+
+  toggleDebug = () => {
+    const opening = !this.state.debugOpen;
+    if (opening) {
+      dbgEnvironment();
+      this.debugTimer = setInterval(
+        () => this.setState({ debugNow: Date.now() }),
+        1000
+      );
+    } else if (this.debugTimer) {
+      clearInterval(this.debugTimer);
+      this.debugTimer = null;
+    }
+    this.setState({ debugOpen: opening });
   };
 
-  pause = () => {
-    /*
-  Pause the current track and reflect it in state + media session.
-  */
-    const deviceId = this.state.deviceID;
-    if (!deviceId) {
+  makeKeepAliveBlob() {
+    // 10s, 8kHz, mono, 8-bit WAV with a tiny (inaudible) 20Hz tone.
+    const sampleRate = 8000;
+    const numSamples = sampleRate * 10;
+    const buffer = new ArrayBuffer(44 + numSamples);
+    const view = new DataView(buffer);
+    const writeString = (offset, str) => {
+      for (let i = 0; i < str.length; i++) {
+        view.setUint8(offset + i, str.charCodeAt(i));
+      }
+    };
+    writeString(0, "RIFF");
+    view.setUint32(4, 36 + numSamples, true);
+    writeString(8, "WAVE");
+    writeString(12, "fmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate, true);
+    view.setUint16(32, 1, true);
+    view.setUint16(34, 8, true);
+    writeString(36, "data");
+    view.setUint32(40, numSamples, true);
+    for (let i = 0; i < numSamples; i++) {
+      const sample =
+        128 + Math.round(2 * Math.sin((2 * Math.PI * 20 * i) / sampleRate));
+      view.setUint8(44 + i, Math.max(0, Math.min(255, sample)));
+    }
+    return new Blob([view], { type: "audio/wav" });
+  }
+
+  startKeepAlive() {
+    if (typeof Audio === "undefined") {
       return;
     }
-    const token = this.accessToken || this.state.token;
-    fetch(`https://api.spotify.com/v1/me/player/pause?device_id=${deviceId}`, {
-      method: "PUT",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
-      },
-    }).then(() => {
-      this.setState({ is_playing: false });
-      if ("mediaSession" in navigator) {
-        navigator.mediaSession.playbackState = "paused";
+    if (this.keepAliveAudio) {
+      if (this.keepAliveAudio.paused) {
+        this.keepAliveAudio.play().catch(() => {});
       }
-    });
+      return;
+    }
+    try {
+      this.keepAliveUrl = URL.createObjectURL(this.makeKeepAliveBlob());
+      const audio = new Audio(this.keepAliveUrl);
+      audio.loop = true;
+      // Deliberately not 0 and not muted: a muted/zero-volume track can still
+      // be frozen. Microscopic volume keeps the tab "audible" to Android.
+      audio.volume = 0.001;
+      this.keepAliveAudio = audio;
+      audio
+        .play()
+        .then(() => {
+          dbgLog("keepalive: silent audio playing");
+          setTimeout(() => {
+            const title =
+              navigator.mediaSession &&
+              navigator.mediaSession.metadata &&
+              navigator.mediaSession.metadata.title;
+            dbgLog(`keepalive: mediaSession title=${title}`);
+          }, 2000);
+        })
+        .catch((e) =>
+          dbgLog(`keepalive: silent audio failed ${e && e.message}`)
+        );
+    } catch (e) {
+      dbgLog(`keepalive: silent audio error ${e && e.message}`);
+    }
+  }
+
+  dumpQueue = () => {
+    fetch(`https://api.spotify.com/v1/me/player/queue`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${this.accessToken}` },
+    })
+      .then((response) => response.json())
+      .then((data) => {
+        const current =
+          data && data.currently_playing ? data.currently_playing.name : "none";
+        const upcoming =
+          data && data.queue ? data.queue.map((track) => track.name) : [];
+        dbgLog(`queue: current="${current}" next=[${upcoming.join(", ")}]`);
+      })
+      .catch((e) => dbgLog(`queue: dump error ${e && e.message}`));
   };
 
+  drainQueue = () => {
+    const step = (count) => {
+      if (count >= 25) {
+        dbgLog("queue: drain stopped (max)");
+        return;
+      }
+      fetch(`https://api.spotify.com/v1/me/player/queue`, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${this.accessToken}` },
+      })
+        .then((response) => response.json())
+        .then((data) => {
+          const upcoming = data && data.queue ? data.queue : [];
+          dbgLog(`queue: drain sees ${upcoming.length} upcoming`);
+          if (upcoming.length === 0) {
+            dbgLog("queue: drain done");
+            return null;
+          }
+          return fetch(
+            `https://api.spotify.com/v1/me/player/next?device_id=${this.state.deviceID}`,
+            {
+              method: "POST",
+              headers: { Authorization: `Bearer ${this.accessToken}` },
+            }
+          )
+            .then(() => new Promise((resolve) => setTimeout(resolve, 400)))
+            .then(() => step(count + 1));
+        })
+        .catch((e) => dbgLog(`queue: drain error ${e && e.message}`));
+    };
+    dbgLog("queue: draining...");
+    step(0);
+  };
+
+  syncFromState(state) {
+    if (!state) {
+      return;
+    }
+    const sdkUri =
+      state.track_window &&
+      state.track_window.current_track &&
+      state.track_window.current_track.uri;
+    if (!sdkUri) {
+      return;
+    }
+    const playingUri = this.state.total_queue[this.state.queue_pos]?.uri;
+    if (playingUri !== sdkUri) {
+      // Search back to front: the most recent occurrence is the one.
+      let idx = -1;
+      for (let i = this.state.total_queue.length - 1; i >= 0; i--) {
+        if (this.state.total_queue[i].uri === sdkUri) {
+          idx = i;
+          break;
+        }
+      }
+      if (idx >= 0) {
+        dbgLog(`bg: synced current to index ${idx}`);
+        this.setState({ queue_pos: idx });
+      }
+    }
+  }
+
+  syncNow() {
+    const player = this.state.player;
+    if (!player || !player.getCurrentState) {
+      return;
+    }
+    player
+      .getCurrentState()
+      .then((state) => this.syncFromState(state))
+      .catch(() => {});
+  }
+
+  handleVisibilityChange = () => {
+    dbgLog(document.hidden ? "event: hidden" : "event: visible");
+    if (document.hidden) {
+      this.startKeepAlive();
+      return;
+    }
+    lastSecond = Date.now();
+    if (this.pendingPlayPosition != null) {
+      this.recoverPlayback(this.pendingPlayPosition);
+    } else {
+      this.syncDevice(false);
+    }
+  };
+
+  recoverPlayback(queuePosition) {
+    /*
+  Playback failed, usually because the SDK device dropped after a network
+  change. Remember the intended track and try to re-establish the player.
+  */
+    this.pendingPlayPosition = queuePosition;
+    dbgLog(`event: recoverPlayback ${queuePosition}`);
+    // A new player cannot autoplay while hidden (it needs a user gesture), so
+    // we wait and let the visibility handler resume when the tab returns.
+    if (document.hidden) {
+      return;
+    }
+    if (this.recovering || Date.now() - this.lastRecoveryAt < 5000) {
+      return;
+    }
+    this.lastRecoveryAt = Date.now();
+    this.recovering = true;
+    this.syncDevice(true);
+  }
 
   updatePlaying = (refreshSelections, setItemBoolean = true) => {
     /*
@@ -606,22 +946,8 @@ class App extends Component {
                 this.getRecs();
               }
 
-              // update android player / notification drawer
-              if ("mediaSession" in navigator) {
-                navigator.mediaSession.metadata = new window.MediaMetadata({
-                  title: data?.item.name ?? "Pickles Music Player",
-                  artist: data?.item.artists[0].name ?? "Pickles",
-                  album: data?.item.album.name ?? "Pickles",
-                  artwork: [{src: data?.item.album.images[0].url ?? "./images/logo.png"}],
-                });
-                navigator.mediaSession.setActionHandler("play", () => this.resume());
-                navigator.mediaSession.setActionHandler("pause", () => this.pause());
-                navigator.mediaSession.setActionHandler("previoustrack", () => this.play(this.state.queue_pos - 1));
-                navigator.mediaSession.setActionHandler("nexttrack", () => this.play(this.state.queue_pos + 1));
-                navigator.mediaSession.playbackState = data?.is_playing
-                  ? "playing"
-                  : "paused";
-              }
+              // Keep the phone / lock screen media controls in sync
+              this.updateMediaSession();
 
               this.updateScrollPosition();
             },
@@ -630,9 +956,18 @@ class App extends Component {
               console.log(e.responseText);
             },
           });
+        } else if (document.hidden) {
+          console.log("device missing while backgrounded; deferring rebuild");
         } else {
-          console.log("device gone, recreating player to resume");
-          this.resume();
+          console.log("another player created");
+          console.log(data);
+          this.setUpPlayer(
+            {
+              access_token: this.state.token,
+              refresh_token: this.state.refresh_token,
+            },
+            true
+          );
         }
       })
       .catch((error) =>
@@ -693,11 +1028,12 @@ class App extends Component {
     let additionalFeatures = this.state.additionalFeatures;
     let primaryFeature = $("#primary_features").val();
     let all_tracks = this.state.total_queue.map((x) => x.id);
-    let all_artists = this.state.total_queue.map((x) => x.artists[0].id);
+    let all_artists = this.state.total_queue.map((x) => x.artists?.[0]?.id);
     if (firstSongs != null) {
       all_tracks = firstSongs.map((x) => x.id);
-      all_artists = firstSongs.map((x) => x.artists[0].id);
+      all_artists = firstSongs.map((x) => x.artists?.[0]?.id);
     }
+    dbgLog(`recs: start seeds=${all_tracks.length}`);
     let tracks_string = "seed_tracks=" + all_tracks.slice(-3).join("%2C");
     let artists_string = "seed_artists=" + all_artists.slice(-3).join("%2C");
 
@@ -710,6 +1046,7 @@ class App extends Component {
     const missingIds = recentIds.filter((id) => !this.featureCache[id]);
 
     const buildRecommendations = (featuresById) => {
+      dbgLog("recs: building");
       // Weight songs by recency: half-life of 5 songs back.
       const rows = [];
       recentIds.forEach((id, idx) => {
@@ -765,8 +1102,16 @@ class App extends Component {
         // Key is circular, so a min/max band is meaningless there.
         if (feature !== "key") {
           const range = featureRanges[feature] || [0, 1];
-          const min = Math.max(range[0], mean - stats.std);
-          const max = Math.min(range[1], mean + stats.std);
+          // Keep at least a small band: a single song has a spread of 0, and a
+          // zero-width target makes Spotify return too few recommendations.
+          // Tempo's floor is 10 BPM, but never smaller than 5% of its range.
+          const minSpread =
+            feature === "tempo"
+              ? Math.max(10, (range[1] - range[0]) * 0.05)
+              : (range[1] - range[0]) * 0.05;
+          const spread = Math.max(stats.std, minSpread);
+          const min = Math.max(range[0], mean - spread);
+          const max = Math.min(range[1], mean + spread);
           additionalFeatureString += "&min_" + feature + "=" + min;
           additionalFeatureString += "&max_" + feature + "=" + max;
         }
@@ -825,6 +1170,9 @@ class App extends Component {
         },
         success: (data) => {
           if (data) {
+            this.recsRetryCount = 0;
+            this.recsRetryAt = 0;
+            dbgLog(`recs: got ${data.tracks ? data.tracks.length : 0}`);
             let recSongs = [];
             let h = 0;
             let shuffled = data.tracks
@@ -835,6 +1183,11 @@ class App extends Component {
               let seen_bool = false;
               for (var j = 0; j < this.state.total_queue.length; j++) {
                 if (shuffled[i].id === this.state.total_queue[j].id) {
+                  seen_bool = true;
+                }
+              }
+              for (j = 0; j < recSongs.length; j++) {
+                if (shuffled[i].id === recSongs[j].id) {
                   seen_bool = true;
                 }
               }
@@ -882,7 +1235,7 @@ class App extends Component {
                     next_features[i] = "";
                     for (var j = 0; j < additionalFeatures.length; j++) {
                       next_features[i] +=
-                        " || " +
+                        (j > 0 ? " || " : "") +
                         additionalFeatures[j] +
                         " : " +
                         features[additionalFeatures[j]];
@@ -902,8 +1255,23 @@ class App extends Component {
             });
           }
         },
-        error: () => {
+        error: (xhr) => {
           console.log("Failure loading recommendations");
+          dbgLog(`recs: recommendations failed ${xhr && xhr.status}`);
+          if (xhr && xhr.status === 429) {
+            const retryAfter =
+              parseInt(xhr.getResponseHeader("Retry-After"), 10) || 20;
+            this.recsRetryCount = (this.recsRetryCount || 0) + 1;
+            if (this.recsRetryCount <= 3) {
+              this.recsRetryAt = Date.now() + retryAfter * 1000;
+              dbgLog(
+                `recs: rate limited, retry ${this.recsRetryCount} in ${retryAfter}s`
+              );
+              setTimeout(() => this.getRecs(firstSongs), retryAfter * 1000);
+            } else {
+              dbgLog("recs: rate limited, giving up");
+            }
+          }
         },
       });
     };
@@ -928,8 +1296,10 @@ class App extends Component {
           }
           buildRecommendations(this.featureCache);
         },
-        error: () => {
+        error: (xhr) => {
           console.log("Failure loading audio features");
+          dbgLog(`recs: audio-features failed ${xhr && xhr.status}`);
+          buildRecommendations(this.featureCache);
         },
       });
     }
@@ -954,26 +1324,31 @@ class App extends Component {
     lastSecond = Date.now();
   }
 
+    // Poll the real player state so we stay in sync even if SDK events are
+    // missed while backgrounded (throttled to ~3s).
+    if (Date.now() - (this.lastSdkSync || 0) > 3000) {
+      this.lastSdkSync = Date.now();
+      this.syncNow();
+    }
+
     // check if next song should play
     // console.log(this.state.total_queue[this.state.queue_pos]?.songDuration)
     // console.log(this.state.progress_ms)
     // console.log(this.state.is_playing)
 
-    if(this.state.progress_ms == 0){
-      if(!this.state.initialStart){
-        if (this.state.maybeDone < 1){
-          console.log("updating from new tick")
-          this.play(this.state.queue_pos + 1);
-          this.setState({
-            maybeDone: 5,
-          })
-        }
-        else{
-          this.setState({
-            maybeDone: this.state.maybeDone - 1,
-          })
-        }
-      }
+    // Fallback end-of-song detector: only if the SDK never reported the end
+    // (i.e. we have run 1.5s past the track length) advance. `endSong` guards
+    // against doubles. The SDK signal is the primary detector.
+    const trackDuration = this.state.total_queue[this.state.queue_pos]?.songDuration;
+    if (
+      this.state.is_playing &&
+      trackDuration &&
+      this.state.progress_ms >= trackDuration + 1500 &&
+      !endSong
+    ) {
+      endSong = true;
+      dbgLog("event: song end (tick)");
+      this.play(this.state.queue_pos + 1);
     }
 
     // if (this.state.is_playing) {
@@ -1008,16 +1383,35 @@ class App extends Component {
     //   lastSecond = Date.now();
     // }
 
-    // Keep the access token fresh. The SDK also asks for a token on demand
-    // via getOAuthToken, so this is just a foreground safety net.
-    if (!this.tokenExpiry || Date.now() > this.tokenExpiry) {
-      this.refreshToken();
+    // Keep our lock-screen actions from being clobbered by the SDK.
+    if (Date.now() - this.lastMediaSessionSync > 5000) {
+      this.lastMediaSessionSync = Date.now();
+      this.registerMediaSessionHandlers();
     }
 
-    // Every ~15s make sure the SDK device hasn't gone offline while idle.
-    if (this.deviceWasReady && Date.now() - this.lastConnectionCheck > 15000) {
-      this.lastConnectionCheck = Date.now();
-      this.checkPlayerConnection();
+    // Resume a play that was interrupted by a lost device (network change).
+    // Skipped while hidden; the visibility handler handles it on return.
+    if (
+      !document.hidden &&
+      this.pendingPlayPosition != null &&
+      !this.recovering &&
+      Date.now() - this.lastRecoveryAt > 5000
+    ) {
+      this.recoverPlayback(this.pendingPlayPosition);
+    }
+
+    // Periodically make sure state.deviceID still points at a live player.
+    if (!document.hidden && Date.now() - this.lastDeviceSync > 20000) {
+      this.lastDeviceSync = Date.now();
+      this.syncDevice(false);
+    }
+
+    // check for token refresh
+    if (Date.now() - this.state.current_time > 1800000) {
+      this.setState({
+        current_time: Date.now(),
+      });
+      this.refreshToken(0);
     }
   }
 
@@ -1025,8 +1419,14 @@ class App extends Component {
     /*
   Cleared state variables associated with songs in the player
   */
-
-  //TODO ADD PAUSE
+    endSong = true;
+    fetch(
+      `https://api.spotify.com/v1/me/player/pause?device_id=${this.state.deviceID}`,
+      {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${this.accessToken}` },
+      }
+    ).catch(() => {});
     this.setState({
       searchValue: "",
       is_playing: false,
@@ -1053,6 +1453,14 @@ class App extends Component {
     const newQueue = [...total.slice(0, index), ...total.slice(index + 1)];
 
     if (newQueue.length === 0) {
+      endSong = true;
+      fetch(
+        `https://api.spotify.com/v1/me/player/pause?device_id=${this.state.deviceID}`,
+        {
+          method: "PUT",
+          headers: { Authorization: `Bearer ${this.accessToken}` },
+        }
+      ).catch(() => {});
       this.setState({
         total_queue: [],
         queue_pos: 0,
@@ -1065,12 +1473,24 @@ class App extends Component {
     }
 
     const newPos = index < oldPos ? oldPos - 1 : oldPos;
-    this.setState({ total_queue: newQueue, queue_pos: newPos }, () => {
+    this.setState(
+      {
+        total_queue: newQueue,
+        queue_pos: newPos,
+      },
+      () => {
       if (index === oldPos) {
         if (oldPos < newQueue.length) {
           this.play(oldPos);
         } else {
-          this.setState({ is_playing: false, progress_ms: 0 });
+          // Removed the last queued track: fall back to the previous track,
+          // shown paused so the user can choose what to play next.
+          endSong = true;
+          const prevPos = newQueue.length - 1;
+          this.setState(
+            { queue_pos: prevPos, is_playing: false, progress_ms: 0 },
+            () => this.updateMediaSession(false)
+          );
           fetch(
             `https://api.spotify.com/v1/me/player/pause?device_id=${this.state.deviceID}`,
             {
@@ -1120,178 +1540,54 @@ class App extends Component {
     }
   };
 
-  refreshToken(x = 0) {
+  refreshToken(x) {
     /*
-  Refresh the Spotify access token and keep the SDK + API calls alive.
-  Returns a promise that resolves with the new token so callers (including
-  the Web Playback SDK's getOAuthToken) can await a fresh token on demand.
+  Refresh spotify access token via api to allow player to stay active and avoid token timeout
   */
-    if (this.refreshTokenPromise) {
-      return this.refreshTokenPromise;
-    }
-
-    this.refreshTokenPromise = new Promise((resolve, reject) => {
-      const attempt = (attemptNumber) => {
-        const refresh_token = this.refresh_token || this.state.refresh_token;
-        if (!refresh_token) {
-          this.refreshTokenPromise = null;
-          reject(new Error("No refresh token available yet"));
-          return;
+    //TODO: add device refresh here
+    $.ajax({
+      url: `https://accounts.spotify.com/api/token`,
+      type: "POST",
+      data: {
+        grant_type: "refresh_token",
+        refresh_token: this.state.refresh_token,
+        client_id: clientId,
+        client_secret: clientSecret,
+      },
+      success: (data) => {
+        console.log("successfully refreshed token");
+        console.log(data);
+        if (data) {
+          this.accessToken = data.access_token;
+          this.setState({
+            token: data.access_token,
+          });
         }
-        $.ajax({
-          url: tokenEndpoint,
-          type: "POST",
-          data: {
-            grant_type: "refresh_token",
-            refresh_token: refresh_token,
-            client_id: clientId,
-            client_secret: clientSecret,
-          },
-          success: (data) => {
-            if (data && data.access_token) {
-              console.log("successfully refreshed token");
-              this.accessToken = data.access_token;
-              this.tokenExpiry =
-                Date.now() + ((data.expires_in || 3600) - 60) * 1000;
-              this.setState({ token: data.access_token });
-              this.refreshTokenPromise = null;
-              resolve(data.access_token);
-            } else {
-              this.refreshTokenPromise = null;
-              reject(new Error("Token refresh returned no access token"));
-            }
-          },
-          error: () => {
-            if (attemptNumber < 3) {
-              console.log("failed to refresh token, retrying", attemptNumber);
-              setTimeout(
-                () => attempt(attemptNumber + 1),
-                1000 * (attemptNumber + 1)
-              );
-            } else {
-              console.log("failed to refresh token after retries");
-              this.refreshTokenPromise = null;
-              reject(new Error("Failed to refresh Spotify token"));
-            }
-          },
-        });
-      };
-      attempt(x);
+      },
+      error: () => {
+        if (x < 10) {
+          console.log("failured to refresh token, trying again");
+          console.log(x);
+          this.refreshToken(x + 1);
+        }
+      },
     });
-
-    return this.refreshTokenPromise;
   }
 
-  getFreshToken = (force = false) => {
-    /*
-  Return a promise for a valid access token, refreshing first if the current
-  one is missing or close to expiring. The Web Playback SDK's getOAuthToken
-  uses this, so the SDK gets a fresh token whenever it asks.
-  */
-    if (
-      !force &&
-      this.accessToken &&
-      this.tokenExpiry &&
-      Date.now() < this.tokenExpiry
-    ) {
-      return Promise.resolve(this.accessToken);
-    }
-    return this.refreshToken();
-  };
-
-  handleAuthError = (player) => {
-    /*
-  The SDK lost authentication (usually an expired token while the tab was
-  backgrounded). Force a fresh token and reconnect.
-  */
-    this.getFreshToken(true)
-      .then(() => this.reconnectPlayer(player))
-      .catch(() => {});
-  };
-
-  scheduleReconnect = (player, delayMs = 3000) => {
-    /*
-  Debounced reconnect so a flurry of not_ready events doesn't hammer the SDK.
-  */
-    if (this.reconnectTimer) {
-      return;
-    }
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null;
-      this.reconnectPlayer(player);
-    }, delayMs);
-  };
-
-  reconnectPlayer = (player) => {
-    const target = player || this.state.player;
-    if (!target || this.isReconnecting) {
-      return;
-    }
-    this.isReconnecting = true;
-    target
-      .connect()
-      .then(() => {
-        this.isReconnecting = false;
-      })
-      .catch(() => {
-        this.isReconnecting = false;
-      });
-  };
-
-  checkPlayerConnection = () => {
-    /*
-  Ask the SDK for its current state and reconnect if the device has gone
-  offline (state is null) or stopped answering.
-  */
-    const player = this.state.player;
-    if (!player || this.isReconnecting) {
-      return;
-    }
-    const timeout = new Promise((_, reject) =>
-      setTimeout(() => reject(new Error("player state timeout")), 4000)
-    );
-    timeout.catch(() => {});
-    Promise.race([player.getCurrentState(), timeout])
-      .then((state) => {
-        if (!state) {
-          this.reconnectPlayer(player);
-        }
-      })
-      .catch(() => {
-        this.reconnectPlayer(player);
-      });
-  };
-
-  onVisibilityChange = () => {
-    /*
-  Browsers throttle/stop timers in background tabs, so the periodic token
-  refresh may not run. When the tab becomes visible again, refresh the token
-  and reconnect the player if it has gone offline.
-  */
-    if (document.visibilityState !== "visible") {
-      return;
-    }
-    this.lastConnectionCheck = 0;
-    this.getFreshToken(true)
-      .then(() => this.checkPlayerConnection())
-      .catch(() => {});
-  };
-
   setUpPlayer(data, playAfter = false) {
+    if (Date.now() - this.lastSetUpAt < 5000) {
+      console.log("skipping duplicate player setup");
+      this.recovering = false;
+      return;
+    }
+    this.lastSetUpAt = Date.now();
     let access_token = data.access_token;
     let refresh_token = data.refresh_token;
     this.accessToken = access_token;
-    this.refresh_token = refresh_token;
-    this.tokenExpiry =
-      Date.now() + ((data.expires_in || 3600) - 60) * 1000;
 
     let player = new window.Spotify.Player({
       name: "Pickles Web Player",
-      getOAuthToken: (cb) => {
-        this.getFreshToken()
-          .then((token) => cb(token))
-          .catch(() => cb(this.accessToken));
-      },
+      getOAuthToken: (cb) => cb(this.accessToken),
     });
 
     // Error handling
@@ -1301,24 +1597,34 @@ class App extends Component {
     }
     );
     player.addListener("authentication_error", (message) => {
-      console.log("authentication_error: " + message.message);
-      this.handleAuthError(player);
-    });
+      //alert(message.message);
+      console.log(message.message);
+    }
+    );
     player.addListener("account_error", (message) => console.log(message.message));
     player.addListener("playback_error", (message) => console.log(message.message));
 
     // Playback status updates based on headphone buttons
     player.addListener("player_state_changed", (state) => {
       let currentSongDuration = this.state.total_queue[this.state.queue_pos]?.songDuration;
-      // console.log(this.state.progress_ms + 1000);
-      // console.log(currentSongDuration);
-      
-      if(this.state.progress_ms >= currentSongDuration){
-        clearInterval(tickInterval);
+
+      // If the player advanced to another track, keep our queue position in
+      // sync with what is actually playing.
+      this.syncFromState(state);
+
+      if (
+        state &&
+        !endSong &&
+        state.paused &&
+        state.position === 0 &&
+        this.state.progress_ms > currentSongDuration * 0.5
+      ) {
+        endSong = true;
+        dbgLog("event: song end (sdk)");
         this.setState({
           progress_ms: 0,
         });
-        this.play(this.state.queue_pos + 1, true);
+        this.play(this.state.queue_pos + 1);
         console.log("played from here");
       }
       else{
@@ -1328,6 +1634,7 @@ class App extends Component {
         is_playing: !state?.paused ?? this.state.is_playing,
         progress_ms: state?.position ?? this.state.progress_ms,
       });
+      this.updateMediaSession(!state?.paused);
         /*
       if (
         state.position >=
@@ -1366,24 +1673,14 @@ class App extends Component {
     // Ready
     player.addListener("ready", ({ device_id }) => {
       console.log("Ready with Device ID", device_id);
-      this.deviceWasReady = true;
-      this.isRecreating = false;
-      this.setState(
-        {
-          deviceID: device_id,
-        },
-        () => {
-          if (this.pendingResume) {
-            this.doResume(device_id);
-          }
-        }
-      );
+      dbgLog("event: SDK ready");
+      this.setState({ deviceID: device_id }, () => this.finishRecovery());
     });
 
     // Not Ready
     player.addListener("not_ready", ({ device_id }) => {
       console.log("Device ID has gone offline: ", device_id);
-      this.scheduleReconnect(player, 3000);
+      dbgLog("event: SDK not_ready");
     });
 
     // Connect to the player!
@@ -1408,13 +1705,18 @@ class App extends Component {
             refresh_token: refresh_token,
             code: code.code,
           },
-          this.getFirstRecs
+          () => {
+            this.getFirstRecs();
+            this.registerMediaSessionHandlers();
+          }
         );
 
           this.getUserImage();
         this.getDevices();
 
-
+        if (playAfter) {
+          this.play();
+        }
       })
       .catch((error) => {
         console.log(error);
@@ -1451,6 +1753,22 @@ class App extends Component {
     }
   }
 
+  componentWillUnmount() {
+    document.removeEventListener(
+      "visibilitychange",
+      this.handleVisibilityChange
+    );
+    if (this.debugTimer) {
+      clearInterval(this.debugTimer);
+    }
+    if (this.keepAliveAudio) {
+      this.keepAliveAudio.pause();
+    }
+    if (this.keepAliveUrl) {
+      URL.revokeObjectURL(this.keepAliveUrl);
+    }
+  }
+
   componentDidMount() {
     /*
  Initial built in function run once this component mounts (will only be called once after the first render)
@@ -1465,9 +1783,32 @@ class App extends Component {
     // enable horizontal scrolls
     this.enableHorizontalScroll();
 
-    // Refresh the Spotify session when the user comes back to the tab
-    // (timers are throttled while backgrounded).
-    document.addEventListener("visibilitychange", this.onVisibilityChange);
+    // Pause recovery while hidden; resume it when the tab comes back.
+    document.addEventListener("visibilitychange", this.handleVisibilityChange);
+    // Keep a Web Lock for the whole session. Chrome exempts locked pages from
+    // freezing/intensive throttling, so audio keeps playing and the refill tick
+    // keeps running when the app is backgrounded. Released on close/discard.
+    try {
+      if (navigator.locks && navigator.locks.request) {
+        navigator.locks
+          .request("pickles-keepalive", () => new Promise(() => {}))
+          .catch(() => {});
+        dbgLog("keepalive: holding web lock");
+      } else {
+        dbgLog("keepalive: web locks unsupported");
+      }
+    } catch (e) {
+      dbgLog(`keepalive: error ${e && e.message}`);
+    }
+    dbgLog(
+      `start: mediaSession ${"mediaSession" in navigator}, MediaMetadata ${typeof window.MediaMetadata}`
+    );
+    try {
+      const lastCrash = sessionStorage.getItem("picklesLastCrash");
+      if (lastCrash) {
+        dbgLog("last crash: " + lastCrash.split("\n")[0]);
+      }
+    } catch (e) {}
 
     //initialize extra pause and play via headphones
     // TODO see if needed
@@ -1641,6 +1982,49 @@ class App extends Component {
       }
     };
 
+  openSearch = () => {
+    const node = this.searchRef.current;
+    if (node) {
+      this.searchFirstRect = node.getBoundingClientRect();
+    }
+    this.setState({ searchFocused: true });
+  };
+
+  closeSearch = () => {
+    this.setState({
+      searchFocused: false,
+      searchValue: "",
+      searchResults: [],
+    });
+  };
+
+  componentDidUpdate(prevProps, prevState) {
+    // Slide the existing search box from its inline spot up to the top (FLIP).
+    if (
+      !prevState.searchFocused &&
+      this.state.searchFocused &&
+      this.searchRef.current &&
+      this.searchFirstRect
+    ) {
+      const node = this.searchRef.current;
+      const first = this.searchFirstRect;
+      this.searchFirstRect = null;
+      const last = node.getBoundingClientRect();
+      node.style.transition = "none";
+      node.style.transform = `translate(${first.left - last.left}px, ${
+        first.top - last.top
+      }px)`;
+      node.style.opacity = "0.7";
+      // force a reflow so the transition starts from the inverted spot
+      void node.offsetWidth;
+      requestAnimationFrame(() => {
+        node.style.transition = "transform 0.35s ease, opacity 0.35s ease";
+        node.style.transform = "translate(0, 0)";
+        node.style.opacity = "1";
+      });
+    }
+  }
+
   render() {
     /*
  Built in Funtion which runs every time this component renders or rerenders due to a state change (called once before componentDidMount)
@@ -1732,6 +2116,7 @@ class App extends Component {
                 isPicklesPlayer={this.state.isPicklesPlayer}
                 isDark={this.state.isDark}
                 updateLastSecond={this.updateLastSecond}
+                searchFocused={this.state.searchFocused}
               />
 
               {/* Song recomendations */}
@@ -1762,7 +2147,15 @@ class App extends Component {
               {/* TODO: move all styles to css */}
 
               {/* Song Search Field & Results */}
-              <div className="Search">
+              {this.state.searchFocused && (
+                <div className="search-backdrop" onClick={this.closeSearch} />
+              )}
+              <div
+                className={
+                  "Search" + (this.state.searchFocused ? " Search--focused" : "")
+                }
+                ref={this.searchRef}
+              >
                 <input
                   id="searchInput"
                   style={{
@@ -1771,12 +2164,19 @@ class App extends Component {
                   placeholder="Song Search..."
                   size="large"
                   onChange={(value) => {
-                    this.setState({ searchValue: value.target.value });
-                    debounce(
-                      this,
-                      this.getSearchResults(value.target.value),
-                      10000
-                    );
+                    const query = value.target.value;
+                    if (query === "") {
+                      this.setState({ searchValue: "", searchResults: [] });
+                      return;
+                    }
+                    this.setState({ searchValue: query });
+                    debounce(this, this.getSearchResults(query), 10000);
+                  }}
+                  onFocus={this.openSearch}
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape") {
+                      this.closeSearch();
+                    }
                   }}
                   allowClear={true}
                   value={this.state.searchValue}
@@ -1875,6 +2275,51 @@ class App extends Component {
                   >
                     Toggle Dark Mode
                 </Button>
+                <Button
+                  style={{ marginLeft: "8px" }}
+                  onClick={() => this.toggleDebug()}
+                >
+                  {this.state.debugOpen ? "Hide Debug" : "Show Debug"}
+                </Button>
+                {this.state.debugOpen && (
+                  <div>
+                    <pre
+                      style={{
+                        textAlign: "left",
+                        whiteSpace: "pre-wrap",
+                        fontSize: "11px",
+                        background: "#00000022",
+                        padding: "8px",
+                        maxHeight: "40vh",
+                        overflow: "auto",
+                      }}
+                    >
+                      {this.recsRetryAt && this.recsRetryAt > this.state.debugNow
+                        ? `next recs retry in ${Math.ceil(
+                            (this.recsRetryAt - this.state.debugNow) / 1000
+                          )}s\n\n`
+                        : ""}
+                      {dbgText()}
+                    </pre>
+                    <Button size="small" onClick={() => dbgClear()}>
+                      Clear Debug
+                    </Button>
+                    <Button
+                      size="small"
+                      style={{ marginLeft: "8px" }}
+                      onClick={() => this.dumpQueue()}
+                    >
+                      Dump Queue
+                    </Button>
+                    <Button
+                      size="small"
+                      style={{ marginLeft: "8px" }}
+                      onClick={() => this.drainQueue()}
+                    >
+                      Drain Queue
+                    </Button>
+                  </div>
+                )}
                 <br />
                 {/* Device Chooser */}
                 {this.state.deviceID && (
