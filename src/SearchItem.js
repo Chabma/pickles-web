@@ -12,12 +12,12 @@ const SearchItem = (props) => {
           key={props.element.uri}
           style={{ width: "100%",}}
           onClick={() => {
-            if (props.total_queue?.length == 0){ 
-              props.setFunc("", []);
+            props.setFunc("", []);
+            if (props.total_queue?.length == 0){
               props.player.activateElement().then(() => {
                 props.queueFunc(props.element, props.queue_pos, true);
               });
-            } 
+            }
           }}
       /*    
       actions={[
@@ -65,7 +65,8 @@ const SearchItem = (props) => {
             width: "12%",
             display: props.total_queue?.length > 0 ? "block" : "none",
           }}
-          onClick={() => {
+          onClick={(event) => {
+            event.stopPropagation();
             props.setFunc("", []);
             props.queueFunc(props.element, props.queue_pos + 1);
           }}
@@ -78,7 +79,8 @@ const SearchItem = (props) => {
             width: "12%",
             display: props.total_queue?.length > 0 ? "block" : "none",
           }}
-          onClick={() => {
+          onClick={(event) => {
+            event.stopPropagation();
             props.setFunc("", []);
             props.queueFunc(props.element, props.total_queue.length);
           }}
