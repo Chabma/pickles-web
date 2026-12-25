@@ -193,6 +193,16 @@
     width: 88%;
 }
 
+.Dark .Search--focused {
+    position: fixed;
+    top: 8vh;
+    left: 6%;
+    width: 88%;
+    height: auto;
+    margin: 0;
+    z-index: 2001;
+}
+
 /*Settings*/
 .Dark .settings_header {
   background-color: #eee;

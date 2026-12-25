@@ -70,20 +70,6 @@ const code = window.location.search.split("?").reduce(function (initial, item) {
   return initial;
 }, {});
 
-// ======= Debounce =======
-const debounce = (context, func, delay) => {
-  let timeout;
-
-  return (...args) => {
-    if (timeout) {
-      clearTimeout(timeout);
-    }
-    timeout = setTimeout(() => {
-      func.apply(context, args);
-    }, delay);
-  };
-};
-
 // Valid min/max ranges for the Spotify audio features we target. Used to
 // clamp the exploration bands so requests stay valid.
 const featureRanges = {
@@ -122,6 +108,8 @@ class App extends Component {
     this.isRecreating = false;
     this.resumeAttempts = 0;
     this.featureCache = {};
+    this.searchRequestId = 0;
+    this.searchDebounceTimer = null;
     this.state = {
       //Variables for login / refresh / flobal
       token: null,
@@ -151,6 +139,7 @@ class App extends Component {
       //Search
       searchValue: "",
       searchResults: [],
+      searchFocused: false,
 
       //Additional Feature Info
       next_features: [],
@@ -164,7 +153,15 @@ class App extends Component {
   Create search items and then add to state total queue
   */
  //TODO: Make search results use latest queue pos even if it changes after search
-    let fetchURL = encodeURI(`q=${query}`);
+    const trimmedQuery = query.trim();
+    if (!trimmedQuery) {
+      this.searchRequestId += 1;
+      this.setState({ searchResults: [] });
+      return;
+    }
+
+    const requestId = ++this.searchRequestId;
+    let fetchURL = encodeURI(`q=${trimmedQuery}`);
 
     //search with spotify api
     fetch(`https://api.spotify.com/v1/search?${fetchURL}&type=track`, {
@@ -179,6 +176,10 @@ class App extends Component {
       })
       .then((response) => response.json())
       .then(({ tracks }) => {
+        // Ignore responses from older requests or after the search was dismissed.
+        if (requestId !== this.searchRequestId) {
+          return;
+        }
         //create an item for each search result
         let results = [];
         tracks.items.forEach((element) => {
@@ -192,9 +193,15 @@ class App extends Component {
               queue_pos={this.state.queue_pos}
               total_queue={this.state.total_queue}
               setFunc={(value, results) => {
+                if (results.length === 0) {
+                  // Cancel any in-flight search so it can't reopen the results.
+                  this.searchRequestId += 1;
+                  clearTimeout(this.searchDebounceTimer);
+                }
                 this.setState({
                   searchValue: value,
                   searchResults: results,
+                  searchFocused: false,
                 });
               }}
               playFunc={this.play}
@@ -209,11 +216,14 @@ class App extends Component {
           searchResults: results,
         });
       })
-      .catch((error) =>
+      .catch((error) => {
+        if (requestId !== this.searchRequestId) {
+          return;
+        }
         this.setState({
           searchResults: [],
-        })
-      );
+        });
+      });
   }
 
   getDevices() {
@@ -1641,6 +1651,34 @@ class App extends Component {
       }
     };
 
+  openSearch = () => {
+    this.setState({ searchFocused: true });
+  };
+
+  closeSearch = () => {
+    this.searchRequestId += 1;
+    clearTimeout(this.searchDebounceTimer);
+    this.setState({
+      searchFocused: false,
+      searchValue: "",
+      searchResults: [],
+    });
+  };
+
+  handleSearchChange = (query) => {
+    if (query.trim() === "") {
+      this.searchRequestId += 1;
+      clearTimeout(this.searchDebounceTimer);
+      this.setState({ searchValue: "", searchResults: [] });
+      return;
+    }
+    this.setState({ searchValue: query });
+    clearTimeout(this.searchDebounceTimer);
+    this.searchDebounceTimer = setTimeout(() => {
+      this.getSearchResults(query);
+    }, 300);
+  };
+
   render() {
     /*
  Built in Funtion which runs every time this component renders or rerenders due to a state change (called once before componentDidMount)
@@ -1651,7 +1689,7 @@ class App extends Component {
     let card;
     if (this.state.searchResults.length > 0) {
       card = (
-        <Card>
+        <Card className="search-results">
           <List itemLayout="horizontal">{this.state.searchResults}</List>
         </Card>
       );
@@ -1762,7 +1800,14 @@ class App extends Component {
               {/* TODO: move all styles to css */}
 
               {/* Song Search Field & Results */}
-              <div className="Search">
+              {this.state.searchFocused && (
+                <div className="search-backdrop" onClick={this.closeSearch} />
+              )}
+              <div
+                className={
+                  "Search" + (this.state.searchFocused ? " Search--focused" : "")
+                }
+              >
                 <input
                   id="searchInput"
                   style={{
@@ -1771,12 +1816,13 @@ class App extends Component {
                   placeholder="Song Search..."
                   size="large"
                   onChange={(value) => {
-                    this.setState({ searchValue: value.target.value });
-                    debounce(
-                      this,
-                      this.getSearchResults(value.target.value),
-                      10000
-                    );
+                    this.handleSearchChange(value.target.value);
+                  }}
+                  onFocus={this.openSearch}
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape") {
+                      this.closeSearch();
+                    }
                   }}
                   allowClear={true}
                   value={this.state.searchValue}

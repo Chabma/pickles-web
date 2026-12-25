@@ -227,6 +227,33 @@
     width: 88%;
 }
 
+.Search--focused {
+  position: fixed;
+  top: 8vh;
+  left: 6%;
+  width: 88%;
+  height: auto;
+  margin: 0;
+  z-index: 2001;
+}
+
+.search-backdrop {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background: rgba(0, 0, 0, 0.5);
+  z-index: 2000;
+}
+
+.Search .search-results .ant-card-body {
+  height: auto;
+  max-height: 40vh;
+  overflow-y: auto;
+  box-sizing: border-box;
+}
+
 /*Settings*/
 .settings_header {
   background-color: #eee;
